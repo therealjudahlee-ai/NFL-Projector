@@ -61,7 +61,10 @@ def load_tracked_picks():
     return pd.DataFrame(columns=cols)
 
 
-def save_tracked_pick(sport, category, selection, matchup, sim_prob, book_odds="-110", ev_pct=0.0, stake=0.0):
+def save_tracked_pick(
+    sport, category, selection, matchup, sim_prob,
+    book_odds="-110", ev_pct=0.0, stake=0.0
+):
     df = load_tracked_picks()
     new_row = pd.DataFrame([{
         "Date": datetime.now().strftime("%Y-%m-%d"),
@@ -104,7 +107,8 @@ def _fetch_espn_boxscore_stats(sport_path, dt_str):
                         grp_name = str(stat_grp.get("name", "")).lower()
                         labels = [str(x).upper() for x in stat_grp.get("labels", [])]
                         for ath_row in stat_grp.get("athletes", []):
-                            ath_name = pro_sim._norm_name(ath_row.get("athlete", {}).get("displayName", ""))
+                            raw_nm = ath_row.get("athlete", {}).get("displayName", "")
+                            ath_name = pro_sim._norm_name(raw_nm)
                             if not ath_name:
                                 continue
                             p_dict = player_stats.setdefault(ath_name, {})
@@ -138,9 +142,12 @@ def _fetch_espn_boxscore_stats(sport_path, dt_str):
                                         p_dict["FG3M"] = num
                             if "football/nfl" in sport_path:
                                 p_dict["rush_rec_yards"] = (
-                                    p_dict.get("rushing_yards", 0.0) + p_dict.get("receiving_yards", 0.0)
+                                    p_dict.get("rushing_yards", 0.0)
+                                    + p_dict.get("receiving_yards", 0.0)
                                 )
-                            if "basketball/nba" in sport_path and all(k in p_dict for k in ["PTS", "REB", "AST"]):
+                            if "basketball/nba" in sport_path and all(
+                                k in p_dict for k in ["PTS", "REB", "AST"]
+                            ):
                                 p_dict["PRA"] = p_dict["PTS"] + p_dict["REB"] + p_dict["AST"]
     except Exception:
         pass
@@ -223,13 +230,46 @@ def _prob_to_ml(prob):
     return f"+{int(round(100.0 * (1.0 - p) / p))}"
 
 
+def calc_ev_and_kelly(true_prob, book_odds_input, bankroll=1000.0):
+    if hasattr(pro_sim, "compute_ev_and_kelly"):
+        return pro_sim.compute_ev_and_kelly(true_prob, book_odds_input, bankroll)
+    try:
+        val = float(str(book_odds_input).replace("x", "").strip())
+    except ValueError:
+        val = -110.0
+    if 1.01 <= val <= 50.0:
+        dec_odds = val
+    elif val >= 100.0:
+        dec_odds = 1.0 + (val / 100.0)
+    elif val <= -100.0:
+        dec_odds = 1.0 + (100.0 / abs(val))
+    else:
+        dec_odds = 1.91
+    implied_prob = 1.0 / dec_odds
+    ev_pct = (true_prob * dec_odds) - 1.0
+    edge_pct = true_prob - implied_prob
+    b = dec_odds - 1.0
+    full_kelly = max(0.0, ((b * true_prob) - (1.0 - true_prob)) / max(b, 0.01))
+    quarter_kelly_pct = full_kelly * 0.25
+    return {
+        "dec_odds": round(dec_odds, 2),
+        "implied_prob": implied_prob,
+        "edge_pct": edge_pct,
+        "ev_pct": ev_pct,
+        "kelly_pct": quarter_kelly_pct,
+        "rec_stake": round(bankroll * quarter_kelly_pct, 2),
+    }
+
+
 def resolve_nfl_primetime_filter(matchup_map, scope_choice, widget_key):
     all_games = sorted({info["game_label"] for info in matchup_map.values()})
     if "Full Week" in scope_choice:
         return False, None
 
     if "Thursday" in scope_choice:
-        tnf_g = sorted({info["game_label"] for info in matchup_map.values() if info.get("is_thursday")})
+        tnf_g = sorted({
+            info["game_label"] for info in matchup_map.values() if info.get("is_thursday")
+        })
         if len(tnf_g) == 1:
             st.info(f"**Thursday Night Football (TNF):** {tnf_g[0]}")
             return True, tnf_g[0]
@@ -239,7 +279,9 @@ def resolve_nfl_primetime_filter(matchup_map, scope_choice, widget_key):
         st.warning("No Thursday Night Football game flagged — select a standalone game below:")
 
     elif "Sunday Night" in scope_choice:
-        snf_g = sorted({info["game_label"] for info in matchup_map.values() if info.get("is_sunday_night")})
+        snf_g = sorted({
+            info["game_label"] for info in matchup_map.values() if info.get("is_sunday_night")
+        })
         if len(snf_g) == 1:
             st.info(f"**Sunday Night Football (SNF):** {snf_g[0]}")
             return True, snf_g[0]
@@ -249,7 +291,9 @@ def resolve_nfl_primetime_filter(matchup_map, scope_choice, widget_key):
         st.warning("No Sunday Night Football game flagged — select a standalone game below:")
 
     elif "Monday Night" in scope_choice:
-        mnf_g = sorted({info["game_label"] for info in matchup_map.values() if info.get("is_monday_night")})
+        mnf_g = sorted({
+            info["game_label"] for info in matchup_map.values() if info.get("is_monday_night")
+        })
         if len(mnf_g) == 1:
             st.info(f"**Monday Night Football (MNF):** {mnf_g[0]}")
             return True, mnf_g[0]
@@ -329,7 +373,10 @@ def ensure_nba_dk_pts(df):
 
 def render_scout_box(text):
     if text:
-        st.markdown(f"<div class='scout-box'>🧠 <b>Why the Model Thinks This:</b> {text}</div>", unsafe_allow_html=True)
+        html_str = (
+            f"<div class='scout-box'>🧠 <b>Why the Model Thinks This:</b> {text}</div>"
+        )
+        st.markdown(html_str, unsafe_allow_html=True)
 
 
 def render_tiered_game_winners(games_list, max_tiers=6, sport_label="NFL"):
@@ -367,8 +414,8 @@ def render_tiered_game_winners(games_list, max_tiers=6, sport_label="NFL"):
                 )
                 st.toast(f"Saved {g['Projected Winner']} to Pick Tracker!")
             why_gw = (
-                f"{g['Projected Winner']} holds a {g['Win Prob']:.1%} simulated win edge ({g['Proj Score']}) "
-                f"factoring in home-field advantage, rest/fatigue, and {g['Flags']}."
+                f"{g['Projected Winner']} holds a {g['Win Prob']:.1%} simulated win edge "
+                f"({g['Proj Score']}) factoring in home-field advantage, rest/fatigue, and {g['Flags']}."
             )
             render_scout_box(why_gw)
 
@@ -541,7 +588,10 @@ def render_tiered_value_plays(candidates, max_tiers=6, sport_label="NFL"):
         with st.container(border=True):
             st.caption(cap_txt)
             c1, c2, c3, c4, c5 = st.columns([2.1, 1, 1, 1, 0.8])
-            p_head = f"#### #{idx} {play['Player']} ({play['Team']}) — OVER {play['Alt Line']} {play['Stat'].upper()}"
+            p_head = (
+                f"#### #{idx} {play['Player']} ({play['Team']}) — "
+                f"OVER {play['Alt Line']} {play['Stat'].upper()}"
+            )
             c1.markdown(p_head)
             c2.metric("Sim Hit Prob", play["Sim Prob"], f"Proj: {play['Median Proj']}")
             c3.metric("Fair Payout", play["Fair Payout"], f"100g: {play['Last 100g (Weighted)']}")
@@ -763,7 +813,10 @@ if sport_tab == "🏈 NFL":
                 "passing_tds", "rushing_tds", "receiving_tds",
             ],
         )
-        default_line = 0.5 if stat_in == "anytime_td" else (85.5 if stat_in == "rush_rec_yards" else 245.5)
+        default_line = (
+            0.5 if stat_in == "anytime_td"
+            else (85.5 if stat_in == "rush_rec_yards" else 245.5)
+        )
         line_in = col3.number_input("Sportsbook Line", value=default_line, step=0.5)
         book_odds_in = col4.text_input("Book Odds / Mult", value="-115")
         star_out = col5.checkbox("Teammate OUT (+8%)")
@@ -779,14 +832,30 @@ if sport_tab == "🏈 NFL":
                 opp = matchup_map[p_team]["opponent"] if p_team in matchup_map else ""
                 bump = 1.08 if star_out else 1.0
                 res = pro_sim.simulate_nfl_prop(ctx, p_logs, opp, stat_in, line_in, manual_bump=bump)
-                ev_info = pro_sim.compute_ev_and_kelly(res["over_prob"], book_odds_in, user_bankroll)
+                ev_info = calc_ev_and_kelly(res["over_prob"], book_odds_in, user_bankroll)
 
                 with st.container(border=True):
                     c1, c2, c3, c4 = st.columns(4)
-                    c1.metric("Median / Exp Proj", f"{res['proj']:.2f}", f"Floor {res['floor']:.1f} / Ceil {res['ceiling']:.1f}")
-                    c2.metric(f"OVER {line_in} Prob", f"{res['over_prob']:.1%}", f"Fair: {res['fair_mult']:.2f}x")
-                    c3.metric("Expected Value (+EV)", f"{ev_info['ev_pct']:+.1%}", f"Edge: {ev_info['edge_pct']:+.1%}")
-                    c4.metric("Quarter-Kelly Stake", f"${ev_info['rec_stake']:.2f}", f"Consistency: {res['consistency']:.0%}")
+                    c1.metric(
+                        "Median / Exp Proj",
+                        f"{res['proj']:.2f}",
+                        f"Floor {res['floor']:.1f} / Ceil {res['ceiling']:.1f}",
+                    )
+                    c2.metric(
+                        f"OVER {line_in} Prob",
+                        f"{res['over_prob']:.1%}",
+                        f"Fair: {res['fair_mult']:.2f}x",
+                    )
+                    c3.metric(
+                        "Expected Value (+EV)",
+                        f"{ev_info['ev_pct']:+.1%}",
+                        f"Edge: {ev_info['edge_pct']:+.1%}",
+                    )
+                    c4.metric(
+                        "Quarter-Kelly Stake",
+                        f"${ev_info['rec_stake']:.2f}",
+                        f"Consistency: {res['consistency']:.0%}",
+                    )
 
                     render_scout_box(res.get("why_text", ""))
                     st.caption(f"**Matchup:** {res['game']} | **Environment:** {res['script_note']}")
@@ -812,7 +881,8 @@ if sport_tab == "🏈 NFL":
                         )
                         save_tracked_pick(
                             "NFL", "Single Prop", sel_txt,
-                            res["game"], res["over_prob"], book_odds_in, ev_info["ev_pct"], ev_info["rec_stake"],
+                            res["game"], res["over_prob"], book_odds_in,
+                            ev_info["ev_pct"], ev_info["rec_stake"],
                         )
                         st.toast("Saved pick to Tracker!")
 
@@ -837,11 +907,17 @@ if sport_tab == "🏈 NFL":
         )
 
         if "TNF Only" in nfl_pt_preset:
-            default_nfl_games = sorted({info["game_label"] for info in matchup_map.values() if info.get("is_thursday")})
+            default_nfl_games = sorted({
+                info["game_label"] for info in matchup_map.values() if info.get("is_thursday")
+            })
         elif "SNF Only" in nfl_pt_preset:
-            default_nfl_games = sorted({info["game_label"] for info in matchup_map.values() if info.get("is_sunday_night")})
+            default_nfl_games = sorted({
+                info["game_label"] for info in matchup_map.values() if info.get("is_sunday_night")
+            })
         elif "MNF Only" in nfl_pt_preset:
-            default_nfl_games = sorted({info["game_label"] for info in matchup_map.values() if info.get("is_monday_night")})
+            default_nfl_games = sorted({
+                info["game_label"] for info in matchup_map.values() if info.get("is_monday_night")
+            })
         else:
             default_nfl_games = all_nfl_games if nfl_all_games_chk else all_nfl_games[:2]
 
@@ -857,7 +933,8 @@ if sport_tab == "🏈 NFL":
                 st.warning("Please select at least one NFL game above.")
             else:
                 recent_pool = reg_stats[
-                    (reg_stats["season"] == ctx["season"]) & (reg_stats["week"] >= max(1, ctx["week"] - 4))
+                    (reg_stats["season"] == ctx["season"])
+                    & (reg_stats["week"] >= max(1, ctx["week"] - 4))
                 ]
                 active = recent_pool[
                     ["player_id", "player_display_name", "position", team_col]
@@ -1286,14 +1363,30 @@ elif sport_tab == "🏀 NBA":
                 opp = matchup_map[t_abbr]["opponent"] if t_abbr in matchup_map else ""
                 bump = 1.07 if star_out else 1.0
                 res = pro_sim.simulate_nba_prop(ctx, p_logs, opp, stat_in, line_in, manual_bump=bump)
-                ev_info = pro_sim.compute_ev_and_kelly(res["over_prob"], nba_odds_in, user_bankroll)
+                ev_info = calc_ev_and_kelly(res["over_prob"], nba_odds_in, user_bankroll)
 
                 with st.container(border=True):
                     c1, c2, c3, c4 = st.columns(4)
-                    c1.metric("Median Projection", f"{res['proj']:.1f}", f"Floor {res['floor']:.1f} / Ceil {res['ceiling']:.1f}")
-                    c2.metric(f"OVER {line_in} Prob", f"{res['over_prob']:.1%}", f"Fair: {res['fair_mult']:.2f}x")
-                    c3.metric("Expected Value (+EV)", f"{ev_info['ev_pct']:+.1%}", f"Edge: {ev_info['edge_pct']:+.1%}")
-                    c4.metric("Quarter-Kelly Stake", f"${ev_info['rec_stake']:.2f}", f"Consistency: {res['consistency']:.0%}")
+                    c1.metric(
+                        "Median Projection",
+                        f"{res['proj']:.1f}",
+                        f"Floor {res['floor']:.1f} / Ceil {res['ceiling']:.1f}",
+                    )
+                    c2.metric(
+                        f"OVER {line_in} Prob",
+                        f"{res['over_prob']:.1%}",
+                        f"Fair: {res['fair_mult']:.2f}x",
+                    )
+                    c3.metric(
+                        "Expected Value (+EV)",
+                        f"{ev_info['ev_pct']:+.1%}",
+                        f"Edge: {ev_info['edge_pct']:+.1%}",
+                    )
+                    c4.metric(
+                        "Quarter-Kelly Stake",
+                        f"${ev_info['rec_stake']:.2f}",
+                        f"Consistency: {res['consistency']:.0%}",
+                    )
 
                     render_scout_box(res.get("why_text", ""))
                     st.caption(f"**Matchup:** {res['game']} | **Script:** {res['script_note']}")
@@ -1314,7 +1407,8 @@ elif sport_tab == "🏀 NBA":
                     if b2.button("📌 Save to Pick Tracker (Auto-Grades Box Score)", key="save_nba_single"):
                         save_tracked_pick(
                             "NBA", "Single Prop", f"{res['player']} OVER {line_in} {stat_in}",
-                            res["game"], res["over_prob"], nba_odds_in, ev_info["ev_pct"], ev_info["rec_stake"],
+                            res["game"], res["over_prob"], nba_odds_in,
+                            ev_info["ev_pct"], ev_info["rec_stake"],
                         )
                         st.toast("Saved pick to Tracker!")
 
@@ -1611,7 +1705,7 @@ elif sport_tab == "🔗 Cross-Sport Ticket Builder & +EV Lab":
         ec1, ec2, ec3, ec4 = st.columns(4)
         sim_p_in = ec1.slider("Model Win / Hit Prob %", 10, 95, 62, key="ev_lab_p") / 100.0
         book_p_in = ec2.text_input("Sportsbook Odds or Payout (e.g. -110, +140, 3.0x)", value="-110", key="ev_lab_o")
-        ev_res = pro_sim.compute_ev_and_kelly(sim_p_in, book_p_in, user_bankroll)
+        ev_res = calc_ev_and_kelly(sim_p_in, book_p_in, user_bankroll)
         ec3.metric("Expected Value (+EV)", f"{ev_res['ev_pct']:+.1%}", f"Implied: {ev_res['implied_prob']:.1%}")
         ec4.metric("Recommended Stake", f"${ev_res['rec_stake']:.2f}", f"Bankroll: ${user_bankroll:,.0f}")
 
@@ -1641,15 +1735,20 @@ elif sport_tab == "🔗 Cross-Sport Ticket Builder & +EV Lab":
                 corr_mult *= 1.06
                 notes.append("QB + Receiver Stack (+6% Correlation Boost)")
 
-        rbs = [x for x in ticket if x.get("position") == "RB" and x.get("stat") in ["rushing_yards", "rush_rec_yards"]]
+        rbs = [
+            x for x in ticket
+            if x.get("position") == "RB" and x.get("stat") in ["rushing_yards", "rush_rec_yards"]
+        ]
         if len(rbs) >= 2 and len({x.get("game") for x in rbs}) == 1 and len({x.get("team") for x in rbs}) >= 2:
             corr_mult *= 0.94
             notes.append("Opposing RBs in Same Game (-6% Game-Script Conflict)")
 
         joint_prob = float(np.clip(raw_joint * corr_mult, 0.005, 0.95))
         fair_mult = round(1.0 / joint_prob, 2)
-        slip_payout = st.text_input("Sportsbook / DFS App Parlay Payout (e.g., 3.0x, 6.0x, +450)", value=f"{fair_mult:.2f}x")
-        slip_ev = pro_sim.compute_ev_and_kelly(joint_prob, slip_payout, user_bankroll)
+        slip_payout = st.text_input(
+            "Sportsbook / DFS App Parlay Payout (e.g., 3.0x, 6.0x, +450)", value=f"{fair_mult:.2f}x"
+        )
+        slip_ev = calc_ev_and_kelly(joint_prob, slip_payout, user_bankroll)
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Correlated Hit Prob", f"{joint_prob:.1%}", f"Fair Payout: {fair_mult:.2f}x")
@@ -1660,7 +1759,10 @@ elif sport_tab == "🔗 Cross-Sport Ticket Builder & +EV Lab":
         c_act1, c_act2 = st.columns(2)
         if c_act1.button("📌 Save Custom Ticket to Pick Tracker", type="primary"):
             desc = " + ".join([f"[{x['sport']}] {x['player']} O{x['line']} {x['stat']}" for x in ticket])
-            save_tracked_pick("Cross-Sport", f"{len(ticket)}-Leg Custom", desc, "Multi-Sport", joint_prob, slip_payout, slip_ev["ev_pct"], slip_ev["rec_stake"])
+            save_tracked_pick(
+                "Cross-Sport", f"{len(ticket)}-Leg Custom", desc,
+                "Multi-Sport", joint_prob, slip_payout, slip_ev["ev_pct"], slip_ev["rec_stake"],
+            )
             st.success("Custom ticket saved to Pick Tracker!")
         if c_act2.button("🗑️ Clear Custom Ticket"):
             st.session_state["custom_ticket"] = []
