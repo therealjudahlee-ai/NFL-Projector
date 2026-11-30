@@ -1,3 +1,4 @@
+import math
 import numpy as np
 import pandas as pd
 
@@ -57,7 +58,6 @@ def simulate_nfl_drive_by_drive(nfl_ctx, game_label, seed=None):
     h_actors = _get_nfl_roster_actors(nfl_ctx, home)
     a_actors = _get_nfl_roster_actors(nfl_ctx, away)
 
-    # Box-score accumulators
     box = {
         h_actors["QB"]: {"Team": home, "Pos": "QB", "Pass Yds": 0, "Pass TD": 0, "INT": 0, "Rush Yds": 0, "Rec": 0, "Rec Yds": 0, "Total TD": 0},
         a_actors["QB"]: {"Team": away, "Pos": "QB", "Pass Yds": 0, "Pass TD": 0, "INT": 0, "Rush Yds": 0, "Rec": 0, "Rec Yds": 0, "Total TD": 0},
@@ -68,7 +68,6 @@ def simulate_nfl_drive_by_drive(nfl_ctx, game_label, seed=None):
         for wr in act["WRs"]:
             box[wr] = {"Team": tm, "Pos": "WR/TE", "Pass Yds": 0, "Pass TD": 0, "INT": 0, "Rush Yds": 0, "Rec": 0, "Rec Yds": 0, "Total TD": 0}
 
-    # ~22 total drives per game (11 per team)
     h_td_rate = np.clip((h_exp / 11.0) / 7.2, 0.14, 0.45)
     a_td_rate = np.clip((a_exp / 11.0) / 7.2, 0.14, 0.45)
     fg_rate = 0.12 if wind >= 18.0 else 0.18
@@ -99,7 +98,6 @@ def simulate_nfl_drive_by_drive(nfl_ctx, game_label, seed=None):
         roll = rng.random()
         pass_bias = 0.46 if is_bad_wx else 0.58
 
-        # Simulate 2-3 highlight plays inside the drive
         n_plays = int(rng.integers(2, 5))
         play_snippets = []
         drive_yds = 0
@@ -121,7 +119,6 @@ def simulate_nfl_drive_by_drive(nfl_ctx, game_label, seed=None):
                 play_snippets.append(f"{runner} {gain}-yd rush")
 
         if roll < td_p:
-            # Touchdown drive
             if rng.random() < pass_bias:
                 scorer = str(rng.choice(act["WRs"]))
                 td_yds = int(rng.integers(4, 32))
@@ -172,13 +169,12 @@ def simulate_nfl_drive_by_drive(nfl_ctx, game_label, seed=None):
             outcome = f"Punt after {drive_yds}-yd drive"
             plays_txt = " → ".join(play_snippets[:2] + [outcome])
 
-        # Compute live win probability from current margin + remaining clock + pregame prior
         margin = h_score - a_score
         time_frac = max(sec_rem / 3600.0, 0.02)
         prior_edge = (h_exp - a_exp) * time_frac
         rem_std = max(11.5 * np.sqrt(time_frac), 1.8)
         z = (margin + prior_edge) / rem_std
-        h_wp = float(np.clip(0.5 * (1.0 + np.math.erf(z / np.sqrt(2.0))), 0.01, 0.99))
+        h_wp = float(np.clip(0.5 * (1.0 + math.erf(z / np.sqrt(2.0))), 0.01, 0.99))
         a_wp = 1.0 - h_wp
 
         timeline.append({
@@ -199,7 +195,6 @@ def simulate_nfl_drive_by_drive(nfl_ctx, game_label, seed=None):
         })
         poss_team = away if is_home_off else home
 
-    # Overtime tiebreaker if tied at 0:00
     if h_score == a_score:
         ot_winner = home if rng.random() < 0.52 else away
         if ot_winner == home:
@@ -319,7 +314,7 @@ def simulate_nba_possession_by_possession(nba_ctx, game_label, seed=None):
                 margin = h_score - a_score
                 t_frac = max(sec_rem / 2880.0, 0.015)
                 z = (margin + (h_exp - a_exp) * t_frac) / max(12.0 * np.sqrt(t_frac), 1.6)
-                h_wp = float(np.clip(0.5 * (1.0 + np.math.erf(z / np.sqrt(2.0))), 0.01, 0.99))
+                h_wp = float(np.clip(0.5 * (1.0 + math.erf(z / np.sqrt(2.0))), 0.01, 0.99))
                 feed.append({
                     "Clock": clock_str,
                     "Team": tm,
@@ -331,7 +326,7 @@ def simulate_nba_possession_by_possession(nba_ctx, game_label, seed=None):
         margin = h_score - a_score
         t_frac = max(sec_rem / 2880.0, 0.015)
         z = (margin + (h_exp - a_exp) * t_frac) / max(12.0 * np.sqrt(t_frac), 1.6)
-        h_wp = float(np.clip(0.5 * (1.0 + np.math.erf(z / np.sqrt(2.0))), 0.01, 0.99))
+        h_wp = float(np.clip(0.5 * (1.0 + math.erf(z / np.sqrt(2.0))), 0.01, 0.99))
         timeline.append({
             "Possession": turn,
             "Clock": clock_str,
