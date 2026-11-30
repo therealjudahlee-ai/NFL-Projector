@@ -8,6 +8,7 @@ import requests
 import streamlit as st
 
 import college_simulator as col_sim
+import game_visualizer as g_viz
 import prop_simulator as pro_sim
 
 st.set_page_config(
@@ -691,7 +692,7 @@ def get_ncaaf():
 # =====================================================================
 st.title("📊 1,000,000-Sim Multi-Sport Command Center")
 st.caption(
-    "NFL • NBA • Men's CBB • CFB | Custom Multi-Game Parlay Builder • Rush+Rec Scrimmage • "
+    "NFL • NBA • Men's CBB • CFB | Play-by-Play Sim Visualizer • Rush+Rec Scrimmage • "
     "Live Kickoff Weather • AI Scout Breakdowns • Auto-Grading Pick Tracker"
 )
 
@@ -755,6 +756,7 @@ if sport_tab == "🏈 NFL":
     mode = st.tabs([
         "🌦️ Stadium Weather",
         "🏆 Game Winners",
+        "🎬 Play-by-Play Sim",
         "🔍 Single Prop + Why",
         "🎰 Custom Multi-Game Parlay Builder",
         "💎 2x–3x Value Finder",
@@ -803,6 +805,45 @@ if sport_tab == "🏈 NFL":
             render_tiered_game_winners(g_res, max_tiers=nfl_gw_tiers, sport_label="NFL")
 
     with mode[2]:
+        st.markdown("### 🎬 Simulated NFL Drive-by-Drive & Win-Probability Visualizer")
+        all_g_viz = sorted({info["game_label"] for info in matchup_map.values()})
+        vc1, vc2 = st.columns([2.5, 1])
+        viz_game = vc1.selectbox("Select NFL Matchup to Simulate", all_g_viz, key="nfl_viz_g")
+        if "nfl_viz_seed" not in st.session_state:
+            st.session_state["nfl_viz_seed"] = 42
+        if vc2.button("🎲 Simulate New Game Script", key="nfl_viz_btn", type="primary"):
+            st.session_state["nfl_viz_seed"] += 1
+
+        if viz_game:
+            sim_out = g_viz.simulate_nfl_drive_by_drive(
+                ctx, viz_game, seed=st.session_state["nfl_viz_seed"]
+            )
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric(
+                "Simulated Final",
+                f"{sim_out['away']} {sim_out['away_score']} — {sim_out['home']} {sim_out['home_score']}",
+            )
+            m2.metric("Simulated Winner", f"🏆 {sim_out['winner']}")
+            m3.metric("Kickoff Weather", sim_out["weather"])
+            m4.metric("Total Drives", len(sim_out["drives_df"]))
+
+            ch1, ch2 = st.columns(2)
+            with ch1:
+                st.caption("**Live Win Probability Trajectory (%)**")
+                wp_cols = [f"{sim_out['home']} Win %", f"{sim_out['away']} Win %"]
+                st.line_chart(sim_out["timeline_df"].set_index("Drive")[wp_cols])
+            with ch2:
+                st.caption("**Running Score Trajectory**")
+                sc_cols = [f"{sim_out['home']} Score", f"{sim_out['away']} Score"]
+                st.line_chart(sim_out["timeline_df"].set_index("Drive")[sc_cols])
+
+            st.markdown("#### 📋 Drive-by-Drive Play Log")
+            st.dataframe(sim_out["drives_df"], use_container_width=True, hide_index=True)
+
+            st.markdown("#### 📊 Simulated Box-Score Leaders")
+            st.dataframe(sim_out["box_df"], use_container_width=True, hide_index=True)
+
+    with mode[3]:
         col1, col2, col3, col4, col5 = st.columns([1.5, 1.4, 1, 1, 1])
         player_in = col1.text_input("Player Name", value="Josh Allen")
         stat_in = col2.selectbox(
@@ -886,7 +927,7 @@ if sport_tab == "🏈 NFL":
                         )
                         st.toast("Saved pick to Tracker!")
 
-    with mode[3]:
+    with mode[4]:
         st.markdown("### 🎰 Personalized NFL Multi-Game Parlay & SGP Builder")
         c1, c2, c3, c4, c5, c6 = st.columns(6)
         min_hr = c1.slider("Min Hit Rate %", 55, 95, 72, key="nfl_hr") / 100.0
@@ -1008,7 +1049,7 @@ if sport_tab == "🏈 NFL":
                     is_single_game=is_single, sport_label="NFL",
                 )
 
-    with mode[4]:
+    with mode[5]:
         st.markdown("### 💎 Tiered NFL 2x–3x Multiplier Value Finder")
         c1, c2, c3, c4, c5 = st.columns(5)
         p_min = c1.slider("Min Hit Rate %", 20, 45, 30, key="nfl_v1") / 100.0
@@ -1110,7 +1151,7 @@ if sport_tab == "🏈 NFL":
                             })
             render_tiered_value_plays(rows, max_tiers=nfl_val_tiers, sport_label="NFL")
 
-    with mode[5]:
+    with mode[6]:
         st.markdown("### 🏈 Tiered NFL Anytime Touchdown Scorer Engine (TNF / SNF / MNF + Weather)")
         c1, c2, c3, c4 = st.columns(4)
         min_td_prob = c1.slider("Min Anytime TD %", 15, 70, 32, key="attd_min") / 100.0
@@ -1190,7 +1231,7 @@ if sport_tab == "🏈 NFL":
                     })
             render_tiered_attd_plays(td_rows, max_tiers=attd_tiers)
 
-    with mode[6]:
+    with mode[7]:
         st.markdown("### 🏆 Pro NFL Classic & Showdown Captain (1.5x) DFS Optimizer")
         dfs_contest_type = st.radio(
             "Contest Format",
@@ -1327,6 +1368,7 @@ elif sport_tab == "🏀 NBA":
 
     mode = st.tabs([
         "🏆 Game Winners",
+        "🎬 Play-by-Play Sim",
         "🔍 Single Prop + Why",
         "🎰 Custom Multi-Game Parlay Builder",
         "💎 2x–3x Value Finder",
@@ -1345,6 +1387,44 @@ elif sport_tab == "🏀 NBA":
             render_tiered_game_winners(g_res, max_tiers=nba_gw_tiers, sport_label="NBA")
 
     with mode[1]:
+        st.markdown("### 🎬 Simulated NBA Possession-by-Possession & Win-Probability Visualizer")
+        nba_games_viz = sorted(ctx["todays_games"])
+        nvc1, nvc2 = st.columns([2.5, 1])
+        nba_viz_game = nvc1.selectbox("Select NBA Matchup to Simulate", nba_games_viz, key="nba_viz_g")
+        if "nba_viz_seed" not in st.session_state:
+            st.session_state["nba_viz_seed"] = 101
+        if nvc2.button("🎲 Simulate New NBA Script", key="nba_viz_btn", type="primary"):
+            st.session_state["nba_viz_seed"] += 1
+
+        if nba_viz_game:
+            nsim = g_viz.simulate_nba_possession_by_possession(
+                ctx, nba_viz_game, seed=st.session_state["nba_viz_seed"]
+            )
+            nm1, nm2, nm3 = st.columns(3)
+            nm1.metric(
+                "Simulated Final",
+                f"{nsim['away']} {nsim['away_score']} — {nsim['home']} {nsim['home_score']}",
+            )
+            nm2.metric("Simulated Winner", f"🏆 {nsim['winner']}")
+            nm3.metric("Possessions Simulated", len(nsim["timeline_df"]) - 1)
+
+            nch1, nch2 = st.columns(2)
+            with nch1:
+                st.caption("**Live Win Probability Trajectory (%)**")
+                nwp_cols = [f"{nsim['home']} Win %", f"{nsim['away']} Win %"]
+                st.line_chart(nsim["timeline_df"].set_index("Possession")[nwp_cols])
+            with nch2:
+                st.caption("**Running Score Trajectory**")
+                nsc_cols = [f"{nsim['home']} Score", f"{nsim['away']} Score"]
+                st.line_chart(nsim["timeline_df"].set_index("Possession")[nsc_cols])
+
+            st.markdown("#### 📋 Crunch-Time & Scoring Play Feed")
+            st.dataframe(nsim["drives_df"], use_container_width=True, hide_index=True)
+
+            st.markdown("#### 📊 Simulated Box-Score Leaders")
+            st.dataframe(nsim["box_df"], use_container_width=True, hide_index=True)
+
+    with mode[2]:
         c1, c2, c3, c4, c5 = st.columns([1.5, 1.3, 1, 1, 1])
         player_in = c1.text_input("Player Name", value="Nikola Jokic")
         stat_in = c2.selectbox(
@@ -1412,7 +1492,7 @@ elif sport_tab == "🏀 NBA":
                         )
                         st.toast("Saved pick to Tracker!")
 
-    with mode[2]:
+    with mode[3]:
         st.markdown("### 🎰 Personalized NBA Multi-Game Parlay & SGP Builder")
         c1, c2, c3, c4, c5 = st.columns(5)
         min_hr = c1.slider("Min Hit Rate % / Leg", 55, 95, 75, key="nba_hr") / 100.0
@@ -1467,7 +1547,7 @@ elif sport_tab == "🏀 NBA":
                     is_single_game=is_nba_single, sport_label="NBA",
                 )
 
-    with mode[3]:
+    with mode[4]:
         st.markdown("### 💎 Tiered NBA 2x–3x Multiplier Value Finder")
         c1, c2, c3, c4 = st.columns(4)
         p_min = c1.slider("Min Hit Rate %", 20, 45, 30, key="nba_v1") / 100.0
@@ -1524,7 +1604,7 @@ elif sport_tab == "🏀 NBA":
                             })
             render_tiered_value_plays(rows, max_tiers=nba_val_tiers, sport_label="NBA")
 
-    with mode[4]:
+    with mode[5]:
         st.markdown("### 🏆 NBA DFS Lineup Builder (8-Player Roster under $50,000)")
         nba_csv = st.file_uploader(
             "Upload DraftKings ('DKSalaries.csv') or FanDuel NBA CSV for Exact Prices",
