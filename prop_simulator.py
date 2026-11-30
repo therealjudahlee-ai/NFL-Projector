@@ -4,7 +4,6 @@ import os
 import re
 import subprocess
 import sys
-import time
 from nba_api.stats.endpoints import leaguegamelog
 import nflreadpy as nfl
 import numpy as np
@@ -12,11 +11,45 @@ import pandas as pd
 import requests
 from scipy.optimize import Bounds, LinearConstraint, milp
 
-N_SIMS = 1_000_000  # 1 Million Monte Carlo simulations per projection
+N_SIMS = 1_000_000
+
+NFL_STADIUMS = {
+    "ARI": (33.5276, -112.2626, "retractable"),
+    "ATL": (33.7554, -84.4008, "retractable"),
+    "BAL": (39.2780, -76.6227, "outdoors"),
+    "BUF": (42.7738, -78.7870, "outdoors"),
+    "CAR": (35.2258, -80.8528, "outdoors"),
+    "CHI": (41.8623, -87.6167, "outdoors"),
+    "CIN": (39.0955, -84.5161, "outdoors"),
+    "CLE": (41.5061, -81.6995, "outdoors"),
+    "DAL": (32.7473, -97.0945, "retractable"),
+    "DEN": (39.7439, -105.0201, "outdoors"),
+    "DET": (42.3400, -83.0456, "dome"),
+    "GB": (44.5013, -88.0622, "outdoors"),
+    "HOU": (29.6847, -95.4107, "retractable"),
+    "IND": (39.7601, -86.1639, "retractable"),
+    "JAX": (30.3240, -81.6373, "outdoors"),
+    "KC": (39.0489, -94.4839, "outdoors"),
+    "LA": (33.9535, -118.3392, "dome"),
+    "LAC": (33.9535, -118.3392, "dome"),
+    "LV": (36.0909, -115.1833, "dome"),
+    "MIA": (25.9580, -80.2389, "outdoors"),
+    "MIN": (44.9736, -93.2575, "dome"),
+    "NE": (42.0909, -71.2643, "outdoors"),
+    "NO": (29.9511, -90.0812, "dome"),
+    "NYG": (40.8135, -74.0745, "outdoors"),
+    "NYJ": (40.8135, -74.0745, "outdoors"),
+    "PHI": (39.9008, -75.1675, "outdoors"),
+    "PIT": (40.4468, -80.0158, "outdoors"),
+    "SEA": (47.5952, -122.3316, "outdoors"),
+    "SF": (37.4033, -121.9694, "outdoors"),
+    "TB": (27.9759, -82.5033, "outdoors"),
+    "TEN": (36.1665, -86.7713, "outdoors"),
+    "WAS": (38.9076, -76.8645, "outdoors"),
+}
 
 
 def _norm_name(name):
-    """Normalizes player names so 'C.J. Stroud' matches 'CJ Stroud'."""
     s = re.sub(r"[^a-z0-9\s]", "", str(name).lower()).strip()
     for suffix in [" jr", " sr", " ii", " iii", " iv"]:
         if s.endswith(suffix):
@@ -24,28 +57,213 @@ def _norm_name(name):
     return s
 
 
-def _ensure_nfl_anytime_td(df):
-    """Computes anytime_td on the fly if missing from cached NFL DataFrames."""
-    if "anytime_td" in df.columns:
-        return df
+def _ensure_nfl_derived_cols(df):
+    """Guarantees anytime_td, rush_rec_yards, and touches exist on cached NFL DataFrames."""
     df = df.copy()
-    rush_td_s = df["rushing_tds"].fillna(0) if "rushing_tds" in df.columns else 0
-    rec_td_s = df["receiving_tds"].fillna(0) if "receiving_tds" in df.columns else 0
-    st_td_s = df["special_teams_tds"].fillna(0) if "special_teams_tds" in df.columns else 0
-    df["anytime_td"] = rush_td_s + rec_td_s + st_td_s
+    if "anytime_td" not in df.columns:
+        r_td = df["rushing_tds"].fillna(0) if "rushing_tds" in df.columns else 0
+        c_td = df["receiving_tds"].fillna(0) if "receiving_tds" in df.columns else 0
+        s_td = df["special_teams_tds"].fillna(0) if "special_teams_tds" in df.columns else 0
+        df["anytime_td"] = r_td + c_td + s_td
+    if "rush_rec_yards" not in df.columns:
+        ru_y = df["rushing_yards"].fillna(0) if "rushing_yards" in df.columns else 0
+        re_y = df["receiving_yards"].fillna(0) if "receiving_yards" in df.columns else 0
+        df["rush_rec_yards"] = ru_y + re_y
+    if "touches" not in df.columns:
+        car = df["carries"].fillna(0) if "carries" in df.columns else 0
+        tgt = df["targets"].fillna(0) if "targets" in df.columns else 0
+        df["touches"] = car + tgt
     return df
 
 
 def prob_to_american_odds(prob):
-    """Converts win probability (0..1) into fair American Moneyline odds."""
     p = float(np.clip(prob, 0.01, 0.99))
     if p >= 0.50:
         return f"{int(round(-100.0 * p / (1.0 - p)))}"
     return f"+{int(round(100.0 * (1.0 - p) / p))}"
 
 
+def american_to_decimal(odds_val):
+    try:
+        val = float(str(odds_val).replace("x", "").strip())
+    except ValueError:
+        return 1.91
+    if 1.01 <= val <= 50.0:
+        return val
+    if val >= 100.0:
+        return 1.0 + (val / 100.0)
+    if val <= -100.0:
+        return 1.0 + (100.0 / abs(val))
+    return 1.91
+
+
+def compute_ev_and_kelly(true_prob, book_odds_input, bankroll=1000.0):
+    dec_odds = american_to_decimal(book_odds_input)
+    implied_prob = 1.0 / dec_odds
+    ev_pct = (true_prob * dec_odds) - 1.0
+    edge_pct = true_prob - implied_prob
+    b = dec_odds - 1.0
+    full_kelly = max(0.0, ((b * true_prob) - (1.0 - true_prob)) / max(b, 0.01))
+    quarter_kelly_pct = full_kelly * 0.25
+    rec_stake = round(bankroll * quarter_kelly_pct, 2)
+    return {
+        "dec_odds": round(dec_odds, 2),
+        "implied_prob": implied_prob,
+        "edge_pct": edge_pct,
+        "ev_pct": ev_pct,
+        "kelly_pct": quarter_kelly_pct,
+        "rec_stake": rec_stake,
+    }
+
+
+def _build_scout_why(
+    sport, player, stat_col, line, proj, over_prob,
+    def_mult, script_mult, consistency, recent_avg, season_avg,
+    flags_list, opponent, breakdown
+):
+    reasons = []
+    if season_avg > 0:
+        diff_pct = (recent_avg - season_avg) / season_avg
+        if diff_pct >= 0.12:
+            reasons.append(f"surging recent form ({recent_avg:.1f} vs {season_avg:.1f} baseline, +{diff_pct:.0%})")
+        elif diff_pct <= -0.12:
+            reasons.append(f"cooled recent volume ({recent_avg:.1f} vs {season_avg:.1f} baseline)")
+        else:
+            reasons.append(f"steady {recent_avg:.1f} recent average across {breakdown}")
+
+    if def_mult >= 1.07:
+        reasons.append(f"{opponent} allows +{(def_mult - 1.0):.0%} above league average to this role")
+    elif def_mult <= 0.93:
+        reasons.append(f"tough {opponent} defense ({(1.0 - def_mult):.0%} below average allowed)")
+
+    clean_flags = [f for f in flags_list if f != "Clean Environment"]
+    if clean_flags:
+        reasons.append("key adjustments: " + ", ".join(clean_flags))
+
+    if stat_col == "anytime_td":
+        reasons.append(f"scored a TD in {consistency:.0%} of his last 10 healthy games")
+    elif consistency >= 0.70:
+        reasons.append(f"high floor ({consistency:.0%} consistency rate over last 10 games)")
+
+    joined = "; ".join(reasons) if reasons else f"balanced volume & matchup ({breakdown})"
+    if stat_col == "anytime_td":
+        return f"Model gives {player} a {over_prob:.1%} chance to score ({proj:.2f} exp. TDs) due to {joined}."
+    return f"Model projects {proj:.1f} {stat_col} ({over_prob:.1%} OVER {line}) driven by {joined}."
+
+
+def fetch_stadium_kickoff_weather(home_team, gameday_str, gametime_str="13:00"):
+    lat, lon, roof = NFL_STADIUMS.get(home_team, (39.8, -98.5, "outdoors"))
+    if roof in ["dome", "closed"]:
+        return {
+            "roof": roof,
+            "temp": 70.0,
+            "wind": 0.0,
+            "gusts": 0.0,
+            "precip_mm": 0.0,
+            "snow_cm": 0.0,
+            "severity": "Dome (Controlled)",
+            "is_bad_weather": False,
+        }
+
+    try:
+        target_date = str(gameday_str).strip()[:10]
+        if not target_date or target_date == "nan":
+            target_date = datetime.now().strftime("%Y-%m-%d")
+        hour_int = 13
+        if gametime_str and ":" in str(gametime_str):
+            hour_int = int(str(gametime_str).split(":")[0])
+
+        url = (
+            f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+            f"&hourly=temperature_2m,precipitation,snowfall,wind_speed_10m,wind_gusts_10m"
+            f"&temperature_unit=fahrenheit&wind_speed_unit=mph"
+            f"&timezone=America%2FNew_York&start_date={target_date}&end_date={target_date}"
+        )
+        resp = requests.get(url, timeout=6).json()
+        hourly = resp.get("hourly", {})
+        times = hourly.get("time", [])
+        if not times:
+            raise ValueError("No hourly weather returned")
+
+        idx = min(max(hour_int, 0), len(times) - 1)
+        temp = float(hourly["temperature_2m"][idx])
+        wind = float(hourly["wind_speed_10m"][idx])
+        gusts = float(hourly["wind_gusts_10m"][idx])
+        precip = float(hourly["precipitation"][idx])
+        snow = float(hourly["snowfall"][idx])
+
+        alerts = []
+        is_bad = False
+        if snow > 0.05:
+            alerts.append(f"❄️ Snow ({snow:.1f}cm)")
+            is_bad = True
+        elif precip >= 0.5:
+            alerts.append(f"🌧️ Rain ({precip:.1f}mm)")
+            is_bad = True
+        if wind >= 15.0 or gusts >= 23.0:
+            alerts.append(f"💨 Wind {wind:.0f}mph (Gusts {gusts:.0f})")
+            is_bad = True
+        if temp <= 28.0:
+            alerts.append(f"🥶 Freezing {temp:.0f}°F")
+            is_bad = True
+
+        sev = " | ".join(alerts) if alerts else f"☀️ Clear ({temp:.0f}°F, {wind:.0f}mph)"
+        return {
+            "roof": roof,
+            "temp": temp,
+            "wind": wind,
+            "gusts": gusts,
+            "precip_mm": precip,
+            "snow_cm": snow,
+            "severity": sev,
+            "is_bad_weather": is_bad,
+        }
+    except Exception:
+        return {
+            "roof": roof,
+            "temp": 62.0,
+            "wind": 6.0,
+            "gusts": 10.0,
+            "precip_mm": 0.0,
+            "snow_cm": 0.0,
+            "severity": "Outdoors (Forecast Pending)",
+            "is_bad_weather": False,
+        }
+
+
+def fetch_live_vegas_odds(api_key, sport_key="americanfootball_nfl"):
+    if not api_key or not str(api_key).strip():
+        return {}
+    odds_map = {}
+    try:
+        url = (
+            f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/"
+            f"?apiKey={api_key.strip()}&regions=us&markets=h2h,totals&oddsFormat=american"
+        )
+        data = requests.get(url, timeout=8).json()
+        if not isinstance(data, list):
+            return {}
+        for ev in data:
+            h_team = ev.get("home_team", "")
+            a_team = ev.get("away_team", "")
+            bms = ev.get("bookmakers", [])
+            if not bms:
+                continue
+            mkts = {m["key"]: m["outcomes"] for m in bms[0].get("markets", [])}
+            h2h = {o["name"]: o["price"] for o in mkts.get("h2h", [])}
+            tots = mkts.get("totals", [])
+            tot_pt = tots[0]["point"] if tots else None
+            odds_map[f"{a_team} @ {h_team}"] = {
+                "home_ml": h2h.get(h_team),
+                "away_ml": h2h.get(a_team),
+                "total": tot_pt,
+            }
+    except Exception:
+        pass
+    return odds_map
+
+
 def fetch_live_dk_salaries(sport="NFL"):
-    """Fetches live DraftKings main-slate salaries from DK's public lobby & draftables endpoints."""
     headers = {"User-Agent": "Mozilla/5.0"}
     salaries, dk_ids, slate_players = {}, {}, set()
     try:
@@ -64,8 +282,8 @@ def fetch_live_dk_salaries(sport="NFL"):
         if not dg_id:
             return salaries, dk_ids, slate_players
 
-        draftables_url = f"https://api.draftkings.com/draftgroups/v1/draftgroups/{dg_id}/draftables"
-        d_data = requests.get(draftables_url, headers=headers, timeout=8).json()
+        d_url = f"https://api.draftkings.com/draftgroups/v1/draftgroups/{dg_id}/draftables"
+        d_data = requests.get(d_url, headers=headers, timeout=8).json()
         for item in d_data.get("draftables", []):
             disp_name = str(item.get("displayName", "")).strip()
             sal = item.get("salary")
@@ -90,7 +308,6 @@ def fetch_live_dk_salaries(sport="NFL"):
 
 
 def _parse_uploaded_dfs_csv(custom_csv_df):
-    """Parses both DraftKings ('Name') and FanDuel ('Nickname'/'First Name'+'Last Name') CSVs."""
     csv_salaries, csv_ids = {}, {}
     if custom_csv_df is None or custom_csv_df.empty:
         return csv_salaries, csv_ids
@@ -123,12 +340,9 @@ def _parse_uploaded_dfs_csv(custom_csv_df):
     return csv_salaries, csv_ids
 
 
-# =====================================================================
-#                   RECENCY-WEIGHTED 100 / 500 REPORT
-# =====================================================================
 def generate_100_500_report(df_2yr, sort_cols, target_col, threshold, entity_mask=None):
-    if target_col == "anytime_td" and "anytime_td" not in df_2yr.columns:
-        df_2yr = _ensure_nfl_anytime_td(df_2yr)
+    if target_col in ["anytime_td", "rush_rec_yards"] and target_col not in df_2yr.columns:
+        df_2yr = _ensure_nfl_derived_cols(df_2yr)
     sub = df_2yr[entity_mask].copy() if entity_mask is not None else df_2yr.copy()
     sub = sub.sort_values(sort_cols).dropna(subset=[target_col])
 
@@ -168,7 +382,7 @@ def build_nfl_context():
     reg_stats = player_stats[player_stats["season_type"] == "REG"].copy()
     reg_stats["sort_key"] = reg_stats["season"] * 100 + reg_stats["week"]
     team_col = "team" if "team" in reg_stats.columns else "recent_team"
-    reg_stats = _ensure_nfl_anytime_td(reg_stats)
+    reg_stats = _ensure_nfl_derived_cols(reg_stats)
 
     def compute_dfs_points(df):
         def get_col(*names):
@@ -334,7 +548,7 @@ def build_nfl_context():
         pass
 
     completed_sched = schedules.dropna(subset=["home_score", "away_score"]).sort_values(["season", "week"])
-    team_off_pts, team_def_pts, team_margin_std, team_net_rating = {}, {}, {}, {}
+    team_off_pts, team_def_pts, team_margin_std = {}, {}, {}
     all_teams = set(completed_sched["home_team"]).union(set(completed_sched["away_team"]))
 
     for t in all_teams:
@@ -342,7 +556,7 @@ def build_nfl_context():
             (completed_sched["home_team"] == t) | (completed_sched["away_team"] == t)
         ].tail(16)
         if t_games.empty:
-            team_off_pts[t], team_def_pts[t], team_margin_std[t], team_net_rating[t] = 22.0, 22.0, 11.0, 0.0
+            team_off_pts[t], team_def_pts[t], team_margin_std[t] = 22.0, 22.0, 11.0
             continue
         scored = np.where(t_games["home_team"] == t, t_games["home_score"], t_games["away_score"])
         allowed = np.where(t_games["home_team"] == t, t_games["away_score"], t_games["home_score"])
@@ -351,7 +565,6 @@ def build_nfl_context():
         w /= w.sum()
         team_off_pts[t] = float(np.sum(scored * w))
         team_def_pts[t] = float(np.sum(allowed * w))
-        team_net_rating[t] = team_off_pts[t] - team_def_pts[t]
         team_margin_std[t] = float(max(np.std(margins), 8.5))
 
     curr_sched = schedules[schedules["season"] == current_season]
@@ -367,27 +580,61 @@ def build_nfl_context():
         vegas_total = game.get("total_line", np.nan)
         has_vegas = pd.notna(spread) and pd.notna(vegas_total)
 
-        roof = str(game.get("roof", "outdoors")).lower()
-        wind = float(game.get("wind", 0)) if pd.notna(game.get("wind", np.nan)) else 0.0
-        temp = float(game.get("temp", 65)) if pd.notna(game.get("temp", np.nan)) else 65.0
-
-        weekday_str = str(game.get("weekday", "")).lower()
         gameday_str = str(game.get("gameday", "")).strip()
+        gametime_str = str(game.get("gametime", "13:00")).strip()
+        weekday_str = str(game.get("weekday", "")).lower()
+
+        wx = fetch_stadium_kickoff_weather(home, gameday_str, gametime_str)
+        roof = wx["roof"]
+        wind = wx["wind"]
+        gusts = wx["gusts"]
+        temp = wx["temp"]
+        precip_mm = wx["precip_mm"]
+        snow_cm = wx["snow_cm"]
+        is_bad_wx = wx["is_bad_weather"]
+
+        hour_kick = 13
+        if ":" in gametime_str:
+            try:
+                hour_kick = int(gametime_str.split(":")[0])
+            except ValueError:
+                hour_kick = 13
+
         is_thursday = (
             ("thursday" in weekday_str)
             or ("thursday" in gameday_str.lower())
             or (gameday_str == today_et_str and now_et.weekday() == 3)
         )
+        is_sunday_night = ("sunday" in weekday_str and hour_kick >= 19)
+        is_monday_night = (
+            ("monday" in weekday_str)
+            or ("monday" in gameday_str.lower())
+            or (gameday_str == today_et_str and now_et.weekday() == 0)
+        )
 
-        # Situational adjustments: Home field (+2.0), TNF road fatigue (-1.2), Wind suppression, Injury drops
+        primetime_slot = "Standard"
+        if is_thursday:
+            primetime_slot = "TNF"
+        elif is_sunday_night:
+            primetime_slot = "SNF"
+        elif is_monday_night:
+            primetime_slot = "MNF"
+
         home_adj = 2.0 - team_injury_penalty.get(home, 0.0)
         away_adj = (-1.2 if is_thursday else 0.0) - team_injury_penalty.get(away, 0.0)
 
         comp_home_pts = ((team_off_pts.get(home, 22.0) + team_def_pts.get(away, 22.0)) / 2.0) + (home_adj * 0.5)
         comp_away_pts = ((team_off_pts.get(away, 22.0) + team_def_pts.get(home, 22.0)) / 2.0) + (away_adj * 0.5)
-        if roof in ["outdoors", "open"] and wind >= 16.0:
-            comp_home_pts *= 0.93
-            comp_away_pts *= 0.93
+
+        wx_score_mult = 1.0
+        if wind >= 15.0 or gusts >= 23.0:
+            wx_score_mult *= 0.92
+        if snow_cm > 0.05 or precip_mm >= 0.5:
+            wx_score_mult *= 0.93
+        if temp <= 28.0:
+            wx_score_mult *= 0.96
+        comp_home_pts *= wx_score_mult
+        comp_away_pts *= wx_score_mult
 
         comp_total = comp_home_pts + comp_away_pts
         blended_total = (0.65 * comp_total + 0.35 * vegas_total) if has_vegas else comp_total
@@ -417,6 +664,8 @@ def build_nfl_context():
                 "is_home": is_home,
                 "home_team": home,
                 "away_team": away,
+                "gameday": gameday_str,
+                "gametime": gametime_str,
                 "team_spread": float(t_spread),
                 "total_line": float(blended_total),
                 "comp_total": float(comp_total),
@@ -432,8 +681,16 @@ def build_nfl_context():
                 "sneaky_blowout": sneaky_blowout,
                 "roof": roof,
                 "wind": wind,
+                "gusts": gusts,
                 "temp": temp,
+                "precip_mm": precip_mm,
+                "snow_cm": snow_cm,
+                "wx_severity": wx["severity"],
+                "is_bad_weather": is_bad_wx,
                 "is_thursday": is_thursday,
+                "is_sunday_night": is_sunday_night,
+                "is_monday_night": is_monday_night,
+                "primetime_slot": primetime_slot,
             }
 
     try:
@@ -451,13 +708,20 @@ def build_nfl_context():
                 for t_code in [h_abbr, a_abbr]:
                     if t_code in matchup_map:
                         matchup_map[t_code]["is_thursday"] = True
+                        matchup_map[t_code]["primetime_slot"] = "TNF"
+            elif now_et.weekday() == 0:
+                for t_code in [h_abbr, a_abbr]:
+                    if t_code in matchup_map:
+                        matchup_map[t_code]["is_monday_night"] = True
+                        matchup_map[t_code]["primetime_slot"] = "MNF"
     except Exception:
         pass
 
     def_lookup = {}
     all_stats = [
-        "passing_yards", "rushing_yards", "receiving_yards", "receptions",
-        "passing_tds", "rushing_tds", "receiving_tds", "anytime_td", "dk_points", "fd_points",
+        "passing_yards", "rushing_yards", "receiving_yards", "rush_rec_yards",
+        "receptions", "passing_tds", "rushing_tds", "receiving_tds",
+        "anytime_td", "dk_points", "fd_points",
     ]
     for pos in ["QB", "RB", "WR", "TE"]:
         pos_df = reg_stats[reg_stats["position"] == pos]
@@ -494,8 +758,39 @@ def build_nfl_context():
     }
 
 
+def get_nfl_weather_report(nfl_ctx):
+    matchup_map = nfl_ctx.get("matchup_map", {})
+    seen = set()
+    rows = []
+    for team, info in matchup_map.items():
+        lbl = info["game_label"]
+        if lbl in seen:
+            continue
+        seen.add(lbl)
+        home = info.get("home_team", team)
+        h_info = matchup_map.get(home, info)
+        impact = (
+            "Downgrade Passing/WRs • Upgrade RBs"
+            if h_info.get("is_bad_weather")
+            else "Neutral / Clean Conditions"
+        )
+        rows.append({
+            "Matchup": lbl,
+            "Slot": h_info.get("primetime_slot", "Standard"),
+            "Kickoff": f"{h_info.get('gameday', '')} {h_info.get('gametime', '')}".strip(),
+            "Stadium": f"{home} ({h_info.get('roof', 'outdoors').title()})",
+            "Forecast": h_info.get("wx_severity", "Clear"),
+            "Temp (°F)": round(h_info.get("temp", 65.0), 0),
+            "Wind (mph)": round(h_info.get("wind", 0.0), 0),
+            "Gusts (mph)": round(h_info.get("gusts", 0.0), 0),
+            "Bad Weather": h_info.get("is_bad_weather", False),
+            "Prop Impact": impact,
+        })
+    rows.sort(key=lambda x: (not x["Bad Weather"], -x["Wind (mph)"]))
+    return rows
+
+
 def simulate_nfl_games(nfl_ctx):
-    """Returns straight-up winner probabilities & projected scores for every NFL game this week."""
     matchup_map = nfl_ctx["matchup_map"]
     seen_games = set()
     results = []
@@ -511,16 +806,14 @@ def simulate_nfl_games(nfl_ctx):
         h_prob = info["home_win_prob"]
         a_prob = info["away_win_prob"]
 
-        if h_prob >= a_prob:
-            winner, win_prob = home, h_prob
-        else:
-            winner, win_prob = away, a_prob
+        winner, win_prob = (home, h_prob) if h_prob >= a_prob else (away, a_prob)
 
         flags = []
-        if info["is_thursday"]:
-            flags.append("TNF Primetime")
-        if info["roof"] in ["outdoors", "open"] and info["wind"] >= 16.0:
-            flags.append(f"Wind {info['wind']:.0f}mph")
+        p_slot = info.get("primetime_slot", "Standard")
+        if p_slot != "Standard":
+            flags.append(f"{p_slot} Primetime")
+        if info.get("is_bad_weather"):
+            flags.append(info.get("wx_severity", "Bad Weather"))
         if info["sneaky_blowout"]:
             flags.append(f"Sneaky Blowout Risk {info['blowout_prob']:.0%}")
         elif info["blowout_prob"] >= 0.36:
@@ -535,7 +828,10 @@ def simulate_nfl_games(nfl_ctx):
             "Proj Score": f"{away} {info['proj_away_pts']:.1f} - {home} {info['proj_home_pts']:.1f}",
             "Home Win %": f"{h_prob:.1%}",
             "Away Win %": f"{a_prob:.1%}",
+            "Primetime": p_slot,
             "Is TNF": info["is_thursday"],
+            "Is SNF": info["is_sunday_night"],
+            "Is MNF": info["is_monday_night"],
             "Flags": " | ".join(flags) if flags else "Clean Environment",
         })
 
@@ -548,11 +844,14 @@ def simulate_nfl_prop(ctx, p_logs, opponent_team, stat_col, prop_line=0.0, manua
         "passing_yards": ("attempts", 8),
         "rushing_yards": ("carries", 4),
         "receiving_yards": ("targets", 2),
+        "rush_rec_yards": ("touches", 6),
         "receptions": ("targets", 2),
     }
     team_col = ctx["team_col"]
-    if stat_col == "anytime_td" and "anytime_td" not in p_logs.columns:
-        p_logs = _ensure_nfl_anytime_td(p_logs)
+    if stat_col in ["anytime_td", "rush_rec_yards"] and (
+        stat_col not in p_logs.columns or "touches" not in p_logs.columns
+    ):
+        p_logs = _ensure_nfl_derived_cols(p_logs)
 
     recent = p_logs.sort_values("sort_key").tail(15).copy()
     full_name = recent["player_display_name"].iloc[-1]
@@ -572,6 +871,9 @@ def simulate_nfl_prop(ctx, p_logs, opponent_team, stat_col, prop_line=0.0, manua
         consistency = float(np.mean(h10["anytime_td"] >= 1.0)) if not h10.empty else 0.0
     else:
         consistency = float(np.mean(h10[stat_col] >= (h10[stat_col].mean() * 0.85))) if not h10.empty else 0.5
+
+    recent_avg = float(healthy[stat_col].tail(4).mean()) if not healthy.empty else 0.0
+    season_avg = float(healthy[stat_col].mean()) if not healthy.empty else 0.0
 
     def_mult = ctx["def_lookup"].get((opponent_team, position, stat_col), 1.0)
     auto_bump = ctx["team_pos_bump"].get((player_team, position), 1.0) * manual_bump
@@ -594,19 +896,48 @@ def simulate_nfl_prop(ctx, p_logs, opponent_team, stat_col, prop_line=0.0, manua
             script_factor = 1.0 + (team_spread * 0.008)
         elif stat_col == "rushing_yards":
             script_factor = 1.0 + (-team_spread * 0.006)
+        elif stat_col == "rush_rec_yards":
+            # Scrimmage yards stay game-script resilient (rushes when ahead, checkdowns when trailing)
+            script_factor = 1.0 + (abs(team_spread) * 0.002)
         else:
             script_factor = 1.0 + (team_spread * 0.005)
 
-        if game_info["roof"] in ["outdoors", "open"] and game_info["wind"] >= 15.0:
-            if stat_col in ["passing_yards", "receiving_yards", "receptions"]:
-                weather_mult *= 0.91
-                flags.append(f"Wind {game_info['wind']:.0f}mph (-9% Pass)")
-            elif stat_col == "rushing_yards":
-                weather_mult *= 1.06
-                flags.append(f"Wind {game_info['wind']:.0f}mph (+6% Rush)")
+        wind_spd = game_info.get("wind", 0.0)
+        gust_spd = game_info.get("gusts", 0.0)
+        snow_cm = game_info.get("snow_cm", 0.0)
+        precip_mm = game_info.get("precip_mm", 0.0)
+        temp_f = game_info.get("temp", 65.0)
+
+        if game_info["roof"] not in ["dome", "closed"]:
+            if wind_spd >= 15.0 or gusts >= 23.0:
+                if stat_col in ["passing_yards", "receiving_yards", "receptions", "passing_tds"]:
+                    weather_mult *= 0.88 if wind_spd >= 20.0 else 0.92
+                    flags.append(f"💨 Wind {wind_spd:.0f}mph (-Pass)")
+                elif stat_col in ["rushing_yards", "rushing_tds"]:
+                    weather_mult *= 1.07
+                    flags.append(f"💨 Wind {wind_spd:.0f}mph (+7% Rush)")
+                elif stat_col == "rush_rec_yards":
+                    weather_mult *= 1.03
+                    flags.append(f"💨 Wind {wind_spd:.0f}mph (+3% Scrimmage)")
+            if snow_cm > 0.05 or precip_mm >= 0.5:
+                wx_tag = "❄️ Snow" if snow_cm > 0.05 else "🌧️ Rain"
+                if stat_col in ["passing_yards", "receiving_yards", "receptions", "passing_tds"]:
+                    weather_mult *= 0.91
+                    flags.append(f"{wx_tag} (-9% Pass)")
+                elif stat_col in ["rushing_yards", "rushing_tds", "rush_rec_yards"]:
+                    weather_mult *= 1.04
+                    flags.append(f"{wx_tag} (+4% Rush/Touch)")
+            if temp_f <= 28.0 and stat_col in ["passing_yards", "receiving_yards"]:
+                weather_mult *= 0.95
+                flags.append(f"🥶 {temp_f:.0f}°F (-5%)")
+
         if game_info["is_thursday"] and not game_info["is_home"]:
             weather_mult *= 0.96
             flags.append("TNF Road (-4%)")
+        elif game_info.get("is_sunday_night"):
+            flags.append("SNF Primetime")
+        elif game_info.get("is_monday_night"):
+            flags.append("MNF Primetime")
 
         blowout_penalty = 1.0
         if blowout_prob >= 0.35:
@@ -618,9 +949,12 @@ def simulate_nfl_prop(ctx, p_logs, opponent_team, stat_col, prop_line=0.0, manua
             flags.append(f"Teammate Out Bump {auto_bump:.2f}x")
 
         script_mult = float(
-            np.clip(total_factor * script_factor * weather_mult * blowout_penalty * auto_bump, 0.80, 1.30)
+            np.clip(total_factor * script_factor * weather_mult * blowout_penalty * auto_bump, 0.72, 1.30)
         )
-        script_note = f"Proj Total: {comp_total:.1f} | Spread: {player_team} {team_spread:+.1f} | Blowout Prob: {blowout_prob:.0%}"
+        script_note = (
+            f"Proj Total: {comp_total:.1f} | Spread: {player_team} {team_spread:+.1f} | "
+            f"Weather: {game_info.get('wx_severity', 'Clear')}"
+        )
     else:
         comp_total = 44.0
         script_mult = float(np.clip(auto_bump, 0.85, 1.25))
@@ -632,7 +966,7 @@ def simulate_nfl_prop(ctx, p_logs, opponent_team, stat_col, prop_line=0.0, manua
         base_lambda = max(0.04, 0.65 * ewm_td + 0.35 * season_td)
         adj_lambda = float(np.clip(base_lambda * def_mult * script_mult, 0.03, 1.65))
         sims = np.random.poisson(adj_lambda, N_SIMS).astype(np.float32)
-        breakdown = f"Expected TDs: {adj_lambda:.2f}/game (Def: {def_mult:.2f}x | Env: {script_mult:.2f}x)"
+        breakdown = f"{adj_lambda:.2f} expected TDs"
         proj_val = adj_lambda
         floor_val = float(np.percentile(sims, 20))
         ceil_val = float(np.percentile(sims, 80))
@@ -651,7 +985,8 @@ def simulate_nfl_prop(ctx, p_logs, opponent_team, stat_col, prop_line=0.0, manua
         sim_vol = np.clip(np.random.normal(adj_vol, vol_std, N_SIMS).astype(np.float32), 0, None)
         sim_eff = np.clip(np.random.normal(adj_eff, eff_std, N_SIMS).astype(np.float32), 0, None)
         sims = sim_vol * sim_eff
-        breakdown = f"{adj_vol:.1f} {vol_col} x {adj_eff:.2f} {stat_col}/{vol_col[:-1]}"
+        unit_lbl = "touches" if vol_col == "touches" else vol_col[:-1]
+        breakdown = f"{adj_vol:.1f} {vol_col} x {adj_eff:.2f} yds/{unit_lbl}"
         proj_val = float(np.median(sims))
         floor_val = float(np.percentile(sims, 20))
         ceil_val = float(np.percentile(sims, 80))
@@ -660,13 +995,18 @@ def simulate_nfl_prop(ctx, p_logs, opponent_team, stat_col, prop_line=0.0, manua
         stat_std = max(healthy[stat_col].std(), 0.5)
         adj_avg = ewm_avg * def_mult * script_mult
         sims = np.clip(np.random.normal(adj_avg, stat_std, N_SIMS).astype(np.float32), 0, None)
-        breakdown = f"Weighted Avg: {adj_avg:.2f}"
+        breakdown = f"{adj_avg:.2f} weighted avg"
         proj_val = float(np.median(sims))
         floor_val = float(np.percentile(sims, 20))
         ceil_val = float(np.percentile(sims, 80))
 
     over_prob = float(np.mean(sims > prop_line))
     fair_mult = round(1.0 / over_prob, 2) if over_prob > 0.01 else 99.0
+    why_text = _build_scout_why(
+        "NFL", full_name, stat_col, prop_line, proj_val, over_prob,
+        def_mult, script_mult, consistency, recent_avg, season_avg,
+        flags, opponent_team, breakdown
+    )
 
     return {
         "sport": "NFL",
@@ -675,11 +1015,13 @@ def simulate_nfl_prop(ctx, p_logs, opponent_team, stat_col, prop_line=0.0, manua
         "team": player_team,
         "opponent": opponent_team,
         "game": game_info["game_label"] if game_info else f"{player_team} vs {opponent_team}",
+        "is_bad_weather": game_info.get("is_bad_weather", False) if game_info else False,
         "comp_total": comp_total,
         "blowout_prob": blowout_prob,
         "sneaky_blowout": sneaky_blowout,
         "consistency": consistency,
         "flags": " | ".join(flags) if flags else "Clean Environment",
+        "why_text": why_text,
         "stat": stat_col,
         "line": prop_line,
         "proj": proj_val,
@@ -697,10 +1039,9 @@ def simulate_nfl_prop(ctx, p_logs, opponent_team, stat_col, prop_line=0.0, manua
 
 
 # =====================================================================
-#             ADVANCED NFL DFS POOL & MULTI-LINEUP SOLVER
+#      NFL DFS POOL, CLASSIC OPTIMIZER & SHOWDOWN CAPTAIN (1.5x)
 # =====================================================================
 def build_nfl_dfs_pool(nfl_ctx, site="DK", custom_csv_df=None):
-    """Builds a projected NFL DFS player pool with live DK/CSV prices & IR/Injury filtering."""
     reg_stats = nfl_ctx["reg_stats"]
     team_col = nfl_ctx["team_col"]
     matchup_map = nfl_ctx["matchup_map"]
@@ -710,7 +1051,11 @@ def build_nfl_dfs_pool(nfl_ctx, site="DK", custom_csv_df=None):
     stat_col = "dk_points" if site == "DK" else "fd_points"
 
     csv_salaries, csv_ids = _parse_uploaded_dfs_csv(custom_csv_df)
-    salary_source = f"Uploaded {site} CSV (Exact Prices)" if csv_salaries else "Estimated Model Prices (Upload CSV for Exact Slate Prices)"
+    salary_source = (
+        f"Uploaded {site} CSV (Exact Prices)"
+        if csv_salaries
+        else "Estimated Model Prices (Upload CSV for Exact Slate Prices)"
+    )
 
     if not csv_salaries and site == "DK":
         live_sals, live_ids, _ = fetch_live_dk_salaries("NFL")
@@ -721,9 +1066,9 @@ def build_nfl_dfs_pool(nfl_ctx, site="DK", custom_csv_df=None):
     recent_pool = reg_stats[
         (reg_stats["season"] == nfl_ctx["season"]) & (reg_stats["week"] >= max(1, nfl_ctx["week"] - 4))
     ]
-    active_players = recent_pool[["player_id", "player_display_name", "position", team_col]].drop_duplicates(
-        subset=["player_id"]
-    )
+    active_players = recent_pool[
+        ["player_id", "player_display_name", "position", team_col]
+    ].drop_duplicates(subset=["player_id"])
 
     pool = []
     for _, p in active_players.iterrows():
@@ -788,25 +1133,23 @@ def build_nfl_dfs_pool(nfl_ctx, site="DK", custom_csv_df=None):
         est_own = float(np.clip(((val - 1.6) * 8.5) + ((team_pts - 21.0) * 1.1), 1.5, 38.0))
         leverage_pts = float(res["ceiling"] * (1.0 - (est_own / 100.0) * 0.45))
 
-        pool.append(
-            {
-                "name": res["player"],
-                "dk_id": csv_ids.get(p_norm, res["player"]),
-                "pos": pos,
-                "team": team,
-                "opp": opp,
-                "game": res["game"],
-                "salary": salary,
-                "proj": round(res["proj"], 2),
-                "ceiling": round(res["ceiling"], 2),
-                "est_own": round(est_own, 1),
-                "leverage": round(leverage_pts, 2),
-                "value": round(val, 2),
-                "flags": res["flags"],
-                "salary_source": salary_source,
-                "_is_dc_qb1": 1 if (pos == "QB" and p_norm in starting_qbs) else 0,
-            }
-        )
+        pool.append({
+            "name": res["player"],
+            "dk_id": csv_ids.get(p_norm, res["player"]),
+            "pos": pos,
+            "team": team,
+            "opp": opp,
+            "game": res["game"],
+            "salary": salary,
+            "proj": round(res["proj"], 2),
+            "ceiling": round(res["ceiling"], 2),
+            "est_own": round(est_own, 1),
+            "leverage": round(leverage_pts, 2),
+            "value": round(val, 2),
+            "flags": res["flags"],
+            "salary_source": salary_source,
+            "_is_dc_qb1": 1 if (pos == "QB" and p_norm in starting_qbs) else 0,
+        })
 
     df_temp = pd.DataFrame(pool)
     if not df_temp.empty and "QB" in df_temp["pos"].values:
@@ -838,24 +1181,22 @@ def build_nfl_dfs_pool(nfl_ctx, site="DK", custom_csv_df=None):
         )
         val = (dst_proj / sal) * 1000.0
         est_own = float(np.clip((val - 1.5) * 6.5, 2.0, 24.0))
-        pool.append(
-            {
-                "name": dst_name,
-                "dk_id": csv_ids.get(dst_norm, dst_name),
-                "pos": "DST",
-                "team": team,
-                "opp": opp,
-                "game": info["game_label"],
-                "salary": sal,
-                "proj": round(dst_proj, 2),
-                "ceiling": round(dst_ceil, 2),
-                "est_own": round(est_own, 1),
-                "leverage": round(dst_ceil * (1.0 - (est_own / 100.0) * 0.45), 2),
-                "value": round(val, 2),
-                "flags": f"Opp Implied: {opp_implied:.1f}",
-                "salary_source": salary_source,
-            }
-        )
+        pool.append({
+            "name": dst_name,
+            "dk_id": csv_ids.get(dst_norm, dst_name),
+            "pos": "DST",
+            "team": team,
+            "opp": opp,
+            "game": info["game_label"],
+            "salary": sal,
+            "proj": round(dst_proj, 2),
+            "ceiling": round(dst_ceil, 2),
+            "est_own": round(est_own, 1),
+            "leverage": round(dst_ceil * (1.0 - (est_own / 100.0) * 0.45), 2),
+            "value": round(val, 2),
+            "flags": f"Opp Implied: {opp_implied:.1f}",
+            "salary_source": salary_source,
+        })
 
     return pd.DataFrame(pool)
 
@@ -873,7 +1214,6 @@ def optimize_nfl_dfs_lineups(
     locked_names=None,
     excluded_names=None,
 ):
-    """Solves 1 to 20 optimal NFL DFS lineups with stacking, bring-backs, anti-cannibalization & exposure."""
     if df_pool.empty:
         return []
 
@@ -971,11 +1311,90 @@ def optimize_nfl_dfs_lineups(
     return lineups
 
 
+def optimize_nfl_showdown_lineups(
+    df_pool,
+    game_label,
+    mode="gpp",
+    num_lineups=3,
+    min_unique=1,
+    locked_names=None,
+    excluded_names=None,
+):
+    g_pool = df_pool[df_pool["game"] == game_label].copy().reset_index(drop=True)
+    if len(g_pool) < 6:
+        return []
+
+    locked_names = {_norm_name(x) for x in (locked_names or [])}
+    excluded_names = {_norm_name(x) for x in (excluded_names or [])}
+    score_col = {"cash": "proj", "gpp": "ceiling", "leverage": "leverage"}[mode]
+
+    expanded = []
+    for pid, r in g_pool.iterrows():
+        nm = _norm_name(r["name"])
+        if nm in excluded_names:
+            continue
+        for slot_type, mult in [("CPT", 1.5), ("FLEX", 1.0)]:
+            expanded.append({
+                "pid": pid,
+                "slot": slot_type,
+                "name": r["name"],
+                "pos": r["pos"],
+                "team": r["team"],
+                "game": r["game"],
+                "salary": int(round((r["salary"] * mult) / 100) * 100),
+                "proj": round(r["proj"] * mult, 2),
+                "ceiling": round(r["ceiling"] * mult, 2),
+                "leverage": round(r["leverage"] * mult, 2),
+                "est_own": r["est_own"],
+                "value": round((r["proj"] * mult) / max(r["salary"] * mult / 1000.0, 1.0), 2),
+                "flags": r["flags"],
+                "is_locked": nm in locked_names,
+            })
+
+    exp_df = pd.DataFrame(expanded)
+    if exp_df.empty:
+        return []
+
+    n = len(exp_df)
+    constraints = [
+        LinearConstraint(exp_df["salary"].values, 0, 50000),
+        LinearConstraint((exp_df["slot"] == "CPT").astype(float).values, 1, 1),
+        LinearConstraint((exp_df["slot"] == "FLEX").astype(float).values, 5, 5),
+    ]
+    for pid in exp_df["pid"].unique():
+        p_vec = (exp_df["pid"] == pid).astype(float).values
+        constraints.append(LinearConstraint(p_vec, 0, 1))
+        if exp_df[exp_df["pid"] == pid]["is_locked"].any():
+            constraints.append(LinearConstraint(p_vec, 1, 1))
+
+    for tm in exp_df["team"].unique():
+        tm_vec = (exp_df["team"] == tm).astype(float).values
+        constraints.append(LinearConstraint(tm_vec, 1, 5))
+
+    lineups = []
+    for _ in range(num_lineups):
+        res = milp(
+            c=-exp_df[score_col].values,
+            integrality=np.ones(n),
+            bounds=Bounds(np.zeros(n), np.ones(n)),
+            constraints=constraints,
+        )
+        if not res.success:
+            break
+        sel = res.x > 0.5
+        chosen = exp_df[sel].copy()
+        chosen["s_ord"] = chosen["slot"].map({"CPT": 0, "FLEX": 1})
+        chosen = chosen.sort_values(["s_ord", "proj"], ascending=[True, False]).reset_index(drop=True)
+        lineups.append(chosen)
+        constraints.append(LinearConstraint(sel.astype(float), 0, 6 - min_unique))
+
+    return lineups
+
+
 # =====================================================================
 #                        NBA DATA & ENGINE LOADER
 # =====================================================================
 def _ensure_nba_dk_pts(df):
-    """Computes DraftKings NBA fantasy points on the fly if missing from cached DataFrames."""
     if "DK_PTS" in df.columns:
         return df
     df = df.copy()
@@ -1012,7 +1431,6 @@ def build_nba_context(target_date_str=None):
     if not target_date_str:
         target_date_str = datetime.now().strftime("%Y-%m-%d")
 
-    print(f"\nLoading NBA 2-year data, Pace/Volatility & {target_date_str} slate...")
     now = datetime.now()
     start_year = now.year if now.month >= 10 else now.year - 1
     curr_szn = f"{start_year}-{str(start_year + 1)[-2:]}"
@@ -1060,8 +1478,8 @@ def build_nba_context(target_date_str=None):
                     "IS_HOME": raw["home_away"].astype(str).str.lower() == "home",
                 })
                 dfs.append(mapped)
-            except Exception as e:
-                print(f"[!] Warning loading HoopR NBA {yr}: {e}")
+            except Exception:
+                pass
 
     nba_df = pd.concat(dfs, ignore_index=True)
     nba_df["GAME_DATE"] = pd.to_datetime(nba_df["GAME_DATE"])
@@ -1158,7 +1576,6 @@ def build_nba_context(target_date_str=None):
             home_rest = int((target_dt - home_last).days) if pd.notna(home_last) else 2
             away_rest = int((target_dt - away_last).days) if pd.notna(away_last) else 2
 
-            # Apply same situational B2B fatigue, road penalty & missing star penalties used in props
             home_b2b_pen = -1.6 if home_rest == 1 else (0.6 if home_rest >= 3 else 0.0)
             away_b2b_pen = -2.8 if away_rest == 1 else (0.5 if away_rest >= 3 else 0.0)
 
@@ -1208,8 +1625,8 @@ def build_nba_context(target_date_str=None):
                     "blowout_prob": blowout_prob,
                     "sneaky_blowout": sneaky_blowout,
                 }
-    except Exception as e:
-        print(f"[!] Could not fetch NBA schedule for {target_date_str}: {e}")
+    except Exception:
+        pass
 
     def_lookup = {}
     for stat in ["PTS", "REB", "AST", "FG3M", "STL", "BLK", "PRA", "PR", "PA", "RA", "DK_PTS"]:
@@ -1240,7 +1657,6 @@ def build_nba_context(target_date_str=None):
 
 
 def simulate_nba_games(nba_ctx):
-    """Returns straight-up winner probabilities using pace, B2B fatigue, road rest & star-out adjustments."""
     matchup_map = nba_ctx["matchup_map"]
     seen_games = set()
     results = []
@@ -1256,10 +1672,7 @@ def simulate_nba_games(nba_ctx):
         h_prob = info["home_win_prob"]
         a_prob = info["away_win_prob"]
 
-        if h_prob >= a_prob:
-            winner, win_prob = home, h_prob
-        else:
-            winner, win_prob = away, a_prob
+        winner, win_prob = (home, h_prob) if h_prob >= a_prob else (away, a_prob)
 
         flags = []
         if matchup_map.get(home, {}).get("is_b2b"):
@@ -1303,6 +1716,8 @@ def simulate_nba_prop(ctx, p_logs, opponent_abbr, stat_col, prop_line=0.0, manua
 
     h10 = healthy.tail(10)
     consistency = float(np.mean(h10[stat_col] >= (h10[stat_col].mean() * 0.85))) if not h10.empty else 0.5
+    recent_avg = float(healthy[stat_col].tail(5).mean()) if not healthy.empty else 0.0
+    season_avg = float(healthy[stat_col].mean()) if not healthy.empty else 0.0
 
     def_mult = ctx["def_lookup"].get((opponent_abbr, stat_col), 1.0)
     auto_bump = ctx["team_usage_bump"].get(team_abbr, 1.0) * manual_bump
@@ -1356,8 +1771,15 @@ def simulate_nba_prop(ctx, p_logs, opponent_abbr, stat_col, prop_line=0.0, manua
     sim_rate = np.clip(np.random.normal(adj_rate, rate_std, N_SIMS).astype(np.float32), 0, None)
     sims = sim_min * sim_rate
 
+    proj_val = float(np.median(sims))
     over_prob = float(np.mean(sims > prop_line))
     fair_mult = round(1.0 / over_prob, 2) if over_prob > 0.01 else 99.0
+    breakdown = f"{adj_min:.1f} mins x {adj_rate:.2f} {stat_col}/min"
+    why_text = _build_scout_why(
+        "NBA", full_name, stat_col, prop_line, proj_val, over_prob,
+        def_mult, float(pace_mult * fatigue_mult * auto_bump), consistency,
+        recent_avg, season_avg, flags, opponent_abbr, breakdown
+    )
 
     return {
         "sport": "NBA",
@@ -1371,9 +1793,10 @@ def simulate_nba_prop(ctx, p_logs, opponent_abbr, stat_col, prop_line=0.0, manua
         "sneaky_blowout": sneaky_blowout,
         "consistency": consistency,
         "flags": " | ".join(flags) if flags else "Clean Environment",
+        "why_text": why_text,
         "stat": stat_col,
         "line": prop_line,
-        "proj": float(np.median(sims)),
+        "proj": proj_val,
         "floor": float(np.percentile(sims, 20)),
         "ceiling": float(np.percentile(sims, 80)),
         "over_prob": over_prob,
@@ -1382,13 +1805,12 @@ def simulate_nba_prop(ctx, p_logs, opponent_abbr, stat_col, prop_line=0.0, manua
         "def_mult": def_mult,
         "script_mult": float(pace_mult * fatigue_mult * auto_bump),
         "script_note": script_note,
-        "breakdown": f"{adj_min:.1f} mins x {adj_rate:.2f} {stat_col}/min",
+        "breakdown": breakdown,
         "games_used": len(healthy),
     }
 
 
 def build_nba_dfs_pool(nba_ctx, custom_csv_df=None):
-    """Builds projected DraftKings NBA DFS pool with live DK/CSV salaries."""
     nba_df = _ensure_nba_dk_pts(nba_ctx["nba_df"])
     matchup_map = nba_ctx["matchup_map"]
 
@@ -1439,7 +1861,6 @@ def build_nba_dfs_pool(nba_ctx, custom_csv_df=None):
 
 
 def optimize_nba_dfs_lineups(df_pool, mode="gpp", num_lineups=1, min_unique=2, max_exposure=0.65, locked_names=None, excluded_names=None):
-    """Solves 1 to 20 optimal 8-player NBA DFS lineups under $50,000."""
     if df_pool.empty:
         return []
     locked_names = {_norm_name(x) for x in (locked_names or [])}
