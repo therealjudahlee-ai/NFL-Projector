@@ -1031,7 +1031,11 @@ def simulate_nfl_prop(
         vol_std = max(_safe_float(healthy[vol_col].std(), 1.5), 1.0)
 
         eff_series = (healthy[stat_col] / healthy[vol_col].replace(0, np.nan)).dropna()
-        ewm_eff = _safe_float(eff_series.ewm(span=4).mean().iloc[-1], 1.0) if not eff_series.empty else 1.0
+        ewm_eff = (
+            _safe_float(eff_series.ewm(span=4).mean().iloc[-1], 1.0)
+            if not eff_series.empty
+            else 1.0
+        )
         eff_std = max(_safe_float(eff_series.std(), 0.15), 0.05) if not eff_series.empty else 0.15
 
         adj_vol = ewm_vol * script_mult
@@ -1804,7 +1808,11 @@ def simulate_nba_prop(ctx, p_logs, opponent_abbr, stat_col, prop_line=0.0, manua
     min_std = max(_safe_float(healthy["MIN"].std(), 2.0), 1.5)
 
     rate_series = (healthy[stat_col] / healthy["MIN"].replace(0, np.nan)).dropna()
-    ewm_rate = _safe_float(rate_series.ewm(span=5).mean().iloc[-1], 0.5) if not rate_series.empty else 0.5
+    ewm_rate = (
+        _safe_float(rate_series.ewm(span=5).mean().iloc[-1], 0.5)
+        if not rate_series.empty
+        else 0.5
+    )
     rate_std = max(_safe_float(rate_series.std(), 0.05), 0.02) if not rate_series.empty else 0.05
 
     flags = []
@@ -1861,7 +1869,7 @@ def simulate_nba_prop(ctx, p_logs, opponent_abbr, stat_col, prop_line=0.0, manua
     why_text = _build_scout_why(
         "NBA", full_name, stat_col, prop_line, proj_val, over_prob,
         def_mult, float(pace_mult * fatigue_mult * auto_bump), consistency,
-        recent_avg, season_avg, flags, opponent_team, breakdown
+        recent_avg, season_avg, flags, opponent_abbr, breakdown
     )
 
     return {
